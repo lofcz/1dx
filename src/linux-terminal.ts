@@ -9,14 +9,18 @@
  * The layout's Command is typed into the new session (same as Konsole's
  * own layout loader). Prefer that when 1dx is already inside Konsole.
  * Otherwise open one new window via `--tabs-from-file`.
+ *
+ * kwi is a single process: `kwi --new-tab` hands the tab to the running
+ * instance and exits, so tabs are opened one after another to keep order.
  */
 
 import { readFileSync } from "fs";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 
 export const LINUX_TERMINALS = [
   "gnome-terminal",
   "konsole",
+  "kwi",
   "xfce4-terminal",
   "mate-terminal",
   "alacritty",
@@ -43,6 +47,8 @@ export function linuxLaunchArgs(
       return { command: "gnome-terminal", args: ["--tab", "--title", title, "--", tempFile] };
     case "konsole":
       return { command: "konsole", args: ["-p", `tabtitle=${title}`, "-e", tempFile] };
+    case "kwi":
+      return { command: "kwi", args: ["--new-tab", "--tab-title", title, "-e", tempFile] };
     case "xfce4-terminal":
       return { command: "xfce4-terminal", args: ["--tab", "--title", title, "-e", tempFile] };
     case "mate-terminal":
@@ -232,16 +238,60 @@ function readProcStatus(pid: number) {
   }
 }
 
-export function findKonsoleAncestorPid(startPid = process.pid) {
+type ProcStatus = { name: string; ppid: number };
+
+/** Nearest ancestor process with one of the given names. */
+export function findAncestor<Name extends string>(
+  names: readonly Name[],
+  startPid = process.pid,
+  readStatus: (pid: number) => ProcStatus | null = readProcStatus,
+): { name: Name; pid: number } | null {
   let pid = startPid;
   for (let i = 0; i < 24; i++) {
     if (!pid || pid <= 1) return null;
-    const status = readProcStatus(pid);
+    const status = readStatus(pid);
     if (!status) return null;
-    if (status.name === "konsole") return pid;
+    const name = names.find((candidate) => candidate === status.name);
+    if (name) return { name, pid };
     pid = status.ppid;
   }
   return null;
+}
+
+export function findKonsoleAncestorPid(startPid = process.pid) {
+  return findAncestor(["konsole"], startPid)?.pid ?? null;
+}
+
+/**
+ * The terminal 1dx is running in. A terminal started from another terminal
+ * inherits its variables, so the process tree wins over the environment.
+ */
+export function detectCurrentTerminal(
+  env: NodeJS.ProcessEnv = process.env,
+  ancestor = findAncestor(["kwi", "konsole"] as const)?.name ?? null,
+  hasKonsoleTarget: () => boolean = () => resolveKonsoleDbusTarget(env) !== null,
+): LinuxTerminal | null {
+  if (ancestor) return ancestor;
+  if (env.TERM_PROGRAM === "kwi") return "kwi";
+  if (env.KONSOLE_VERSION || hasKonsoleTarget()) return "konsole";
+  if (env.GNOME_TERMINAL_SERVICE || env.GNOME_TERMINAL_SCREEN) return "gnome-terminal";
+  return null;
+}
+
+/** Opens tabs in the running kwi, in order. Returns how many were opened. */
+export function openKwiTabs(
+  tabs: LinuxTab[],
+  workdir: string,
+  run: (command: string, args: string[]) => boolean = (command, args) =>
+    spawnSync(command, args, { stdio: "ignore", cwd: workdir, timeout: 10_000 }).status === 0,
+) {
+  let opened = 0;
+  for (const tab of tabs) {
+    const launch = linuxLaunchArgs("kwi", tab.title, tab.tempFile);
+    if (!run(launch.command, launch.args)) break;
+    opened += 1;
+  }
+  return opened;
 }
 
 export function resolveKonsoleDbusTarget(

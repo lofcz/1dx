@@ -3,6 +3,9 @@ import {
   buildKonsoleLayoutFile,
   buildKonsoleTabsFile,
   collectKonsoleHints,
+  detectCurrentTerminal,
+  findAncestor,
+  openKwiTabs,
   konsoleWindowPath,
   konsoleExecCommand,
   linuxBatchLaunchArgs,
@@ -151,5 +154,47 @@ describe("shouldRunCloseOnFinishInline", () => {
 
   test("long-running services still use a terminal tab", () => {
     expect(shouldRunCloseOnFinishInline(false, false)).toBe(false);
+  });
+});
+
+describe("current terminal", () => {
+  const tree = (names: string[]) => (pid: number) => {
+    const name = names[pid - 100];
+    return name ? { name, ppid: pid + 1 } : null;
+  };
+
+  test("the nearest terminal in the process tree wins", () => {
+    const names = ["kwi", "konsole"] as const;
+    expect(findAncestor(names, 100, tree(["bun", "zsh", "kwi", "zsh", "konsole"]))).toEqual({ name: "kwi", pid: 102 });
+    expect(findAncestor(names, 100, tree(["bun", "zsh", "konsole", "zsh", "kwi"]))).toEqual({ name: "konsole", pid: 102 });
+    expect(findAncestor(names, 100, tree(["bun", "zsh", "systemd"]))).toBeNull();
+  });
+
+  test("inherited variables do not override the process tree", () => {
+    expect(detectCurrentTerminal({ KONSOLE_VERSION: "260800" }, "kwi", () => true)).toBe("kwi");
+    expect(detectCurrentTerminal({ TERM_PROGRAM: "kwi" }, "konsole", () => false)).toBe("konsole");
+  });
+
+  test("falls back to the environment", () => {
+    expect(detectCurrentTerminal({ TERM_PROGRAM: "kwi" }, null, () => false)).toBe("kwi");
+    expect(detectCurrentTerminal({}, null, () => true)).toBe("konsole");
+    expect(detectCurrentTerminal({ GNOME_TERMINAL_SCREEN: "/x" }, null, () => false)).toBe("gnome-terminal");
+    expect(detectCurrentTerminal({}, null, () => false)).toBeNull();
+  });
+});
+
+describe("kwi tabs", () => {
+  const tabs = ["edge", "web", "db"].map((title) => ({ title, tempFile: `/tmp/${title}.sh` }));
+
+  test("opens every tab in order in the running window", () => {
+    const calls: string[][] = [];
+    expect(openKwiTabs(tabs, "/repo", (command, args) => calls.push([command, ...args]) > 0)).toBe(3);
+    expect(calls[0]).toEqual(["kwi", "--new-tab", "--tab-title", "edge", "-e", "/tmp/edge.sh"]);
+    expect(calls.map((call) => call.at(-1))).toEqual(["/tmp/edge.sh", "/tmp/web.sh", "/tmp/db.sh"]);
+  });
+
+  test("stops at the first failure so the rest can open elsewhere", () => {
+    let count = 0;
+    expect(openKwiTabs(tabs, "/repo", () => ++count < 2)).toBe(1);
   });
 });

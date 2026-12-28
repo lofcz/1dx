@@ -15,8 +15,10 @@ import { resolveServiceStartCommand } from "./shell-command.ts";
 import {
   LINUX_TERMINALS,
   buildKonsoleTabsFile,
+  detectCurrentTerminal,
   linuxBatchLaunchArgs,
   linuxLaunchArgs,
+  openKwiTabs,
   resolveKonsoleDbusTarget,
   shouldRunCloseOnFinishInline,
   terminalSupportsBatchTabs,
@@ -390,11 +392,7 @@ function focusWtTab(index: number) {
 }
 
 function findLinuxTerminal() {
-  const preferred = resolveKonsoleDbusTarget() || process.env.KONSOLE_VERSION
-    ? "konsole"
-    : process.env.GNOME_TERMINAL_SERVICE || process.env.GNOME_TERMINAL_SCREEN
-      ? "gnome-terminal"
-      : null;
+  const preferred = detectCurrentTerminal();
   const candidates = preferred
     ? [preferred, ...LINUX_TERMINALS.filter((name) => name !== preferred)]
     : LINUX_TERMINALS;
@@ -411,13 +409,20 @@ function findLinuxTerminal() {
 }
 
 function flushLinuxTerminalQueue(projectRoot: string): string | null {
-  const tabs = terminalQueue.splice(0).map((tab) => ({
+  let tabs = terminalQueue.splice(0).map((tab) => ({
     title: tab.title ?? tab.safeTitle,
     tempFile: tab.tempFile,
   }));
   if (tabs.length === 0) return null;
 
-  const terminal = findLinuxTerminal();
+  let terminal = findLinuxTerminal();
+  if (terminal === "kwi" && detectCurrentTerminal() === "kwi") {
+    const opened = openKwiTabs(tabs, projectRoot);
+    if (opened === tabs.length) return `Opened ${opened} tab(s) in this kwi`;
+    // Services must still start. Launch the tabs kwi did not take elsewhere.
+    tabs = tabs.slice(opened);
+    terminal = LINUX_TERMINALS.find((name) => name !== "kwi" && Bun.which(name)) ?? null;
+  }
   if (!terminal) {
     for (const tab of tabs) {
       spawn("bash", [tab.tempFile], { detached: true, stdio: "ignore", cwd: projectRoot }).unref();
