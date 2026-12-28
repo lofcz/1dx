@@ -18,7 +18,8 @@ import {
   detectCurrentTerminal,
   linuxBatchLaunchArgs,
   linuxLaunchArgs,
-  openKwiTabs,
+  openAttachedTabs,
+  readTerminalDesktopEntries,
   resolveKonsoleDbusTarget,
   shouldRunCloseOnFinishInline,
   terminalSupportsBatchTabs,
@@ -391,23 +392,6 @@ function focusWtTab(index: number) {
   spawnWt(["-w", "0", "ft", "-t", String(index)]);
 }
 
-function findLinuxTerminal() {
-  const preferred = detectCurrentTerminal();
-  const candidates = preferred
-    ? [preferred, ...LINUX_TERMINALS.filter((name) => name !== preferred)]
-    : LINUX_TERMINALS;
-
-  for (const terminal of candidates) {
-    try {
-      execSync(`which ${terminal}`, { stdio: "pipe" });
-      return terminal;
-    } catch {
-      // ignore
-    }
-  }
-  return null;
-}
-
 function flushLinuxTerminalQueue(projectRoot: string): string | null {
   let tabs = terminalQueue.splice(0).map((tab) => ({
     title: tab.title ?? tab.safeTitle,
@@ -415,14 +399,19 @@ function flushLinuxTerminalQueue(projectRoot: string): string | null {
   }));
   if (tabs.length === 0) return null;
 
-  let terminal = findLinuxTerminal();
-  if (terminal === "kwi" && detectCurrentTerminal() === "kwi") {
-    const opened = openKwiTabs(tabs, projectRoot);
-    if (opened === tabs.length) return `Opened ${opened} tab(s) in this kwi`;
-    // Services must still start. Launch the tabs kwi did not take elsewhere.
+  const desktopEntries = readTerminalDesktopEntries();
+  const current = detectCurrentTerminal(desktopEntries.keys());
+  if (current) {
+    const opened = openAttachedTabs(current, tabs, projectRoot);
+    if (opened === tabs.length) return `Opened ${opened} tab(s) in this ${current}`;
+    // Services must still start. The rest open as new windows below.
     tabs = tabs.slice(opened);
-    terminal = LINUX_TERMINALS.find((name) => name !== "kwi" && Bun.which(name)) ?? null;
   }
+
+  const terminal = [current, process.env.TERMINAL, ...LINUX_TERMINALS, ...desktopEntries.keys()].find(
+    // tmux is not a window; without its server there is nothing to open.
+    (name) => name && name !== "tmux" && Bun.which(desktopEntries.get(name)?.command ?? name),
+  );
   if (!terminal) {
     for (const tab of tabs) {
       spawn("bash", [tab.tempFile], { detached: true, stdio: "ignore", cwd: projectRoot }).unref();
@@ -456,7 +445,7 @@ function flushLinuxTerminalQueue(projectRoot: string): string | null {
   }
 
   for (const tab of tabs) {
-    const launch = linuxLaunchArgs(terminal, tab.title, tab.tempFile);
+    const launch = linuxLaunchArgs(terminal, tab.title, tab.tempFile, desktopEntries.get(terminal));
     spawn(launch.command, launch.args, {
       detached: true,
       stdio: "ignore",

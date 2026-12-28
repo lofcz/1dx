@@ -4,8 +4,10 @@ import {
   buildKonsoleTabsFile,
   collectKonsoleHints,
   detectCurrentTerminal,
-  findAncestor,
-  openKwiTabs,
+  attachCommand,
+  findTerminalAncestor,
+  openAttachedTabs,
+  parseTerminalDesktopEntry,
   konsoleWindowPath,
   konsoleExecCommand,
   linuxBatchLaunchArgs,
@@ -160,41 +162,75 @@ describe("shouldRunCloseOnFinishInline", () => {
 describe("current terminal", () => {
   const tree = (names: string[]) => (pid: number) => {
     const name = names[pid - 100];
-    return name ? { name, ppid: pid + 1 } : null;
+    return name ? { names: [name], ppid: pid + 1 } : null;
   };
+  const find = (names: string[], extra: string[] = []) =>
+    findTerminalAncestor(new Set(["kwi", "konsole", "gnome-terminal", ...extra]), 100, tree(names))?.name ?? null;
 
   test("the nearest terminal in the process tree wins", () => {
-    const names = ["kwi", "konsole"] as const;
-    expect(findAncestor(names, 100, tree(["bun", "zsh", "kwi", "zsh", "konsole"]))).toEqual({ name: "kwi", pid: 102 });
-    expect(findAncestor(names, 100, tree(["bun", "zsh", "konsole", "zsh", "kwi"]))).toEqual({ name: "konsole", pid: 102 });
-    expect(findAncestor(names, 100, tree(["bun", "zsh", "systemd"]))).toBeNull();
+    expect(find(["bun", "zsh", "kwi", "zsh", "konsole"])).toBe("kwi");
+    expect(find(["bun", "zsh", "konsole", "zsh", "kwi"])).toBe("konsole");
+    expect(find(["bun", "zsh", "systemd"])).toBeNull();
   });
 
+  test("maps server processes and finds terminals known only from desktop entries", () => {
+    expect(find(["bun", "zsh", "gnome-terminal-server"])).toBe("gnome-terminal");
+    expect(find(["bun", "zsh", "futureterm"], ["futureterm"])).toBe("futureterm");
+  });
+
+  const detect = (env: NodeJS.ProcessEnv, ancestor: string | null = null, konsole = false) =>
+    detectCurrentTerminal([], env, () => ancestor, () => konsole);
+
   test("inherited variables do not override the process tree", () => {
-    expect(detectCurrentTerminal({ KONSOLE_VERSION: "260800" }, "kwi", () => true)).toBe("kwi");
-    expect(detectCurrentTerminal({ TERM_PROGRAM: "kwi" }, "konsole", () => false)).toBe("konsole");
+    expect(detect({ KONSOLE_VERSION: "260800" }, "kwi", true)).toBe("kwi");
+    expect(detect({ TERM_PROGRAM: "kwi" }, "ghostty")).toBe("ghostty");
   });
 
   test("falls back to the environment", () => {
-    expect(detectCurrentTerminal({ TERM_PROGRAM: "kwi" }, null, () => false)).toBe("kwi");
-    expect(detectCurrentTerminal({}, null, () => true)).toBe("konsole");
-    expect(detectCurrentTerminal({ GNOME_TERMINAL_SCREEN: "/x" }, null, () => false)).toBe("gnome-terminal");
-    expect(detectCurrentTerminal({}, null, () => false)).toBeNull();
+    expect(detect({ TERM_PROGRAM: "WezTerm" })).toBe("wezterm");
+    expect(detect({ TERM_PROGRAM: "vscode" })).toBeNull();
+    expect(detect({ KITTY_WINDOW_ID: "1" })).toBe("kitty");
+    expect(detect({}, null, true)).toBe("konsole");
+    expect(detect({ GNOME_TERMINAL_SCREEN: "/x" })).toBe("gnome-terminal");
+    expect(detect({})).toBeNull();
   });
 });
 
-describe("kwi tabs", () => {
+describe("desktop entries", () => {
+  test("describe how to launch a terminal 1dx does not know", () => {
+    const entry = parseTerminalDesktopEntry(
+      "[Desktop Entry]\nExec=/opt/future --flag\nCategories=System;TerminalEmulator;\nX-TerminalArgExec=--run\nX-TerminalArgTitle=--title=\n[Desktop Action new]\nExec=other\n",
+    );
+    expect(entry).toEqual({ command: "/opt/future", execArg: "--run", titleArg: "--title=" });
+    expect(linuxLaunchArgs("future", "Web", "/tmp/web.sh", entry!)).toEqual({
+      command: "/opt/future",
+      args: ["--title=Web", "--run", "/tmp/web.sh"],
+    });
+  });
+
+  test("ignore other applications", () => {
+    expect(parseTerminalDesktopEntry("[Desktop Entry]\nExec=code\nCategories=Development;\n")).toBeNull();
+  });
+});
+
+describe("attached tabs", () => {
   const tabs = ["edge", "web", "db"].map((title) => ({ title, tempFile: `/tmp/${title}.sh` }));
 
-  test("opens every tab in order in the running window", () => {
+  test("open in order in the running instance", () => {
     const calls: string[][] = [];
-    expect(openKwiTabs(tabs, "/repo", (command, args) => calls.push([command, ...args]) > 0)).toBe(3);
-    expect(calls[0]).toEqual(["kwi", "--new-tab", "--tab-title", "edge", "-e", "/tmp/edge.sh"]);
+    const run = ({ command, args }: { command: string; args: string[] }) => calls.push([command, ...args]) > 0;
+    expect(openAttachedTabs("ghostty", tabs, "/repo", run)).toBe(3);
+    expect(calls[0]).toEqual(["ghostty", "+new-tab", "--working-directory=/repo", "--title=edge", "-e", "/tmp/edge.sh"]);
     expect(calls.map((call) => call.at(-1))).toEqual(["/tmp/edge.sh", "/tmp/web.sh", "/tmp/db.sh"]);
   });
 
-  test("stops at the first failure so the rest can open elsewhere", () => {
+  test("stop at the first failure so the rest open as windows", () => {
     let count = 0;
-    expect(openKwiTabs(tabs, "/repo", () => ++count < 2)).toBe(1);
+    expect(openAttachedTabs("kwi", tabs, "/repo", () => ++count < 2)).toBe(1);
+  });
+
+  test("kitty needs a control socket", () => {
+    expect(attachCommand("kitty", tabs[0]!, "/repo", {})).toBeNull();
+    expect(attachCommand("kitty", tabs[0]!, "/repo", { KITTY_LISTEN_ON: "unix:/tmp/k" })?.command).toBe("kitten");
   });
 });

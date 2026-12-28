@@ -10,11 +10,15 @@
  * own layout loader). Prefer that when 1dx is already inside Konsole.
  * Otherwise open one new window via `--tabs-from-file`.
  *
- * kwi is a single process: `kwi --new-tab` hands the tab to the running
- * instance and exits, so tabs are opened one after another to keep order.
+ * Every other terminal is found by walking up the process tree and matching
+ * known names plus installed desktop entries in the TerminalEmulator category.
+ * Tabs go to the running instance where the terminal has a command for that
+ * (`attachCommand`), otherwise to new windows of the same terminal.
  */
 
-import { readFileSync } from "fs";
+import { readFileSync, readdirSync, readlinkSync } from "fs";
+import { homedir } from "os";
+import { basename, join } from "path";
 import { execFileSync, spawnSync } from "child_process";
 
 export const LINUX_TERMINALS = [
@@ -24,31 +28,106 @@ export const LINUX_TERMINALS = [
   "xfce4-terminal",
   "mate-terminal",
   "alacritty",
+  "ghostty",
   "kitty",
   "wezterm",
+  "ptyxis",
   "foot",
   "xterm",
 ] as const;
 
 export type LinuxTerminal = (typeof LINUX_TERMINALS)[number];
 
+/** Processes whose name differs from the command that launches the terminal. */
+const PROCESS_ALIASES: Record<string, string> = {
+  "gnome-terminal-server": "gnome-terminal",
+  "gnome-terminal-": "gnome-terminal",
+  "wezterm-gui": "wezterm",
+  "ptyxis-agent": "ptyxis",
+  "tmux: server": "tmux",
+};
+
 export type LinuxTab = {
   title: string;
   tempFile: string;
 };
 
+export type LaunchCommand = { command: string; args: string[] };
+
+/** `X-TerminalArg*` keys from the xdg-terminal-exec specification. */
+export type TerminalDesktopEntry = {
+  command: string;
+  execArg: string;
+  titleArg?: string;
+};
+
+export function parseTerminalDesktopEntry(text: string): TerminalDesktopEntry | null {
+  const keys: Record<string, string> = {};
+  let inEntry = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("[")) {
+      inEntry = line.trim() === "[Desktop Entry]";
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (inEntry && eq > 0) keys[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  if (!keys.Categories?.split(";").includes("TerminalEmulator")) return null;
+  const command = (keys.TryExec || keys.Exec?.split(/\s+/)[0] || "").replace(/^"|"$/g, "");
+  // The real terminal is hidden behind these; their name says nothing.
+  if (!command || ["env", "flatpak", "snap", "sh", "bash"].includes(basename(command))) return null;
+  return {
+    command,
+    execArg: keys["X-TerminalArgExec"] ?? "-e",
+    titleArg: keys["X-TerminalArgTitle"] || undefined,
+  };
+}
+
+/** Installed terminal emulators by executable name. */
+export function readTerminalDesktopEntries(env: NodeJS.ProcessEnv = process.env) {
+  const dataDirs = [
+    env.XDG_DATA_HOME || join(homedir(), ".local/share"),
+    ...(env.XDG_DATA_DIRS || "/usr/local/share:/usr/share").split(":"),
+  ];
+  const entries = new Map<string, TerminalDesktopEntry>();
+  for (const dir of dataDirs) {
+    let files: string[];
+    try {
+      files = readdirSync(join(dir, "applications"));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".desktop")) continue;
+      try {
+        const entry = parseTerminalDesktopEntry(readFileSync(join(dir, "applications", file), "utf8"));
+        const name = entry && basename(entry.command);
+        if (entry && name && !entries.has(name)) entries.set(name, entry);
+      } catch {
+        // unreadable entry
+      }
+    }
+  }
+  return entries;
+}
+
 export function linuxLaunchArgs(
   terminal: LinuxTerminal | string,
   title: string,
   tempFile: string,
-): { command: string; args: string[] } {
+  desktopEntry?: TerminalDesktopEntry,
+): LaunchCommand {
   switch (terminal) {
     case "gnome-terminal":
       return { command: "gnome-terminal", args: ["--tab", "--title", title, "--", tempFile] };
     case "konsole":
       return { command: "konsole", args: ["-p", `tabtitle=${title}`, "-e", tempFile] };
     case "kwi":
-      return { command: "kwi", args: ["--new-tab", "--tab-title", title, "-e", tempFile] };
+      return { command: "kwi", args: ["--tab-title", title, "-e", tempFile] };
+    case "ghostty":
+      return { command: "ghostty", args: [`--title=${title}`, "-e", tempFile] };
+    case "ptyxis":
+      return { command: "ptyxis", args: ["--new-window", "-T", title, "--", tempFile] };
     case "xfce4-terminal":
       return { command: "xfce4-terminal", args: ["--tab", "--title", title, "-e", tempFile] };
     case "mate-terminal":
@@ -63,9 +142,71 @@ export function linuxLaunchArgs(
       return { command: "foot", args: ["-T", title, tempFile] };
     case "xterm":
       return { command: "xterm", args: ["-title", title, "-e", tempFile] };
-    default:
-      return { command: terminal, args: ["-e", tempFile] };
+    default: {
+      const titleArg = desktopEntry?.titleArg;
+      const execArg = desktopEntry?.execArg ?? "-e";
+      return {
+        command: desktopEntry?.command ?? terminal,
+        args: [
+          ...(!titleArg ? [] : titleArg.endsWith("=") ? [titleArg + title] : [titleArg, title]),
+          ...(execArg ? [execArg] : []),
+          tempFile,
+        ],
+      };
+    }
   }
+}
+
+/**
+ * Command that adds a tab to the instance 1dx is running in, or null when the
+ * terminal has none. Alacritty has no tabs; its window joins the same process.
+ */
+export function attachCommand(
+  terminal: string,
+  tab: LinuxTab,
+  workdir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): LaunchCommand | null {
+  const { title, tempFile } = tab;
+  switch (terminal) {
+    case "kwi":
+      return { command: "kwi", args: ["--new-tab", "--workdir", workdir, "--tab-title", title, "-e", tempFile] };
+    case "ghostty":
+      // Ghostty picks the window from GHOSTTY_SURFACE_ID.
+      return { command: "ghostty", args: ["+new-tab", `--working-directory=${workdir}`, `--title=${title}`, "-e", tempFile] };
+    case "tmux":
+      return { command: "tmux", args: ["new-window", "-d", "-n", title, "-c", workdir, quoteForShell(tempFile)] };
+    case "wezterm":
+      return { command: "wezterm", args: ["cli", "spawn", "--cwd", workdir, "--", tempFile] };
+    case "kitty":
+      // Without a socket kitty would answer through this tty, which the dashboard owns.
+      return env.KITTY_LISTEN_ON
+        ? { command: "kitten", args: ["@", "launch", "--type=tab", "--keep-focus", "--tab-title", title, "--cwd", workdir, tempFile] }
+        : null;
+    case "ptyxis":
+      return { command: "ptyxis", args: ["--tab", "-d", workdir, "-T", title, "--", tempFile] };
+    case "alacritty":
+      return { command: "alacritty", args: ["msg", "create-window", "--working-directory", workdir, "--title", title, "-e", tempFile] };
+    default:
+      return null;
+  }
+}
+
+/** Opens tabs one after another to keep their order. Returns how many opened. */
+export function openAttachedTabs(
+  terminal: string,
+  tabs: LinuxTab[],
+  workdir: string,
+  run: (launch: LaunchCommand) => boolean = ({ command, args }) =>
+    spawnSync(command, args, { stdio: "ignore", cwd: workdir, timeout: 10_000 }).status === 0,
+) {
+  let opened = 0;
+  for (const tab of tabs) {
+    const launch = attachCommand(terminal, tab, workdir);
+    if (!launch || !run(launch)) break;
+    opened += 1;
+  }
+  return opened;
 }
 
 export function terminalSupportsBatchTabs(terminal: LinuxTerminal | string) {
@@ -238,28 +379,43 @@ function readProcStatus(pid: number) {
   }
 }
 
-type ProcStatus = { name: string; ppid: number };
+type ProcInfo = { names: string[]; ppid: number };
 
-/** Nearest ancestor process with one of the given names. */
-export function findAncestor<Name extends string>(
-  names: readonly Name[],
+function readProcInfo(pid: number): ProcInfo | null {
+  const status = readProcStatus(pid);
+  if (!status) return null;
+  const names = [status.name];
+  try {
+    // comm is cut to 15 characters; the executable name is not.
+    names.push(basename(readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")));
+  } catch {
+    // another user's process
+  }
+  return { names, ppid: status.ppid };
+}
+
+/** Nearest ancestor process that is one of the given terminals. */
+export function findTerminalAncestor(
+  terminals: ReadonlySet<string>,
   startPid = process.pid,
-  readStatus: (pid: number) => ProcStatus | null = readProcStatus,
-): { name: Name; pid: number } | null {
+  readInfo: (pid: number) => ProcInfo | null = readProcInfo,
+): { name: string; pid: number } | null {
   let pid = startPid;
   for (let i = 0; i < 24; i++) {
     if (!pid || pid <= 1) return null;
-    const status = readStatus(pid);
-    if (!status) return null;
-    const name = names.find((candidate) => candidate === status.name);
-    if (name) return { name, pid };
-    pid = status.ppid;
+    const info = readInfo(pid);
+    if (!info) return null;
+    for (const raw of info.names) {
+      const name = PROCESS_ALIASES[raw] ?? raw;
+      if (terminals.has(name)) return { name, pid };
+    }
+    pid = info.ppid;
   }
   return null;
 }
 
 export function findKonsoleAncestorPid(startPid = process.pid) {
-  return findAncestor(["konsole"], startPid)?.pid ?? null;
+  return findTerminalAncestor(new Set(["konsole"]), startPid)?.pid ?? null;
 }
 
 /**
@@ -267,31 +423,22 @@ export function findKonsoleAncestorPid(startPid = process.pid) {
  * inherits its variables, so the process tree wins over the environment.
  */
 export function detectCurrentTerminal(
+  installed: Iterable<string> = readTerminalDesktopEntries().keys(),
   env: NodeJS.ProcessEnv = process.env,
-  ancestor = findAncestor(["kwi", "konsole"] as const)?.name ?? null,
+  findAncestor: (terminals: ReadonlySet<string>) => string | null = (terminals) =>
+    findTerminalAncestor(terminals)?.name ?? null,
   hasKonsoleTarget: () => boolean = () => resolveKonsoleDbusTarget(env) !== null,
-): LinuxTerminal | null {
+): string | null {
+  const terminals = new Set<string>([...LINUX_TERMINALS, "tmux", ...installed]);
+  const ancestor = findAncestor(terminals);
   if (ancestor) return ancestor;
-  if (env.TERM_PROGRAM === "kwi") return "kwi";
+  const program = env.TERM_PROGRAM?.toLowerCase();
+  if (program && terminals.has(program)) return program;
+  if (env.KITTY_WINDOW_ID) return "kitty";
+  if (env.ALACRITTY_WINDOW_ID) return "alacritty";
   if (env.KONSOLE_VERSION || hasKonsoleTarget()) return "konsole";
   if (env.GNOME_TERMINAL_SERVICE || env.GNOME_TERMINAL_SCREEN) return "gnome-terminal";
   return null;
-}
-
-/** Opens tabs in the running kwi, in order. Returns how many were opened. */
-export function openKwiTabs(
-  tabs: LinuxTab[],
-  workdir: string,
-  run: (command: string, args: string[]) => boolean = (command, args) =>
-    spawnSync(command, args, { stdio: "ignore", cwd: workdir, timeout: 10_000 }).status === 0,
-) {
-  let opened = 0;
-  for (const tab of tabs) {
-    const launch = linuxLaunchArgs("kwi", tab.title, tab.tempFile);
-    if (!run(launch.command, launch.args)) break;
-    opened += 1;
-  }
-  return opened;
 }
 
 export function resolveKonsoleDbusTarget(
